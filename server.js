@@ -10,91 +10,117 @@ app.use(express.json());
 app.use(cors());
 
 // ══════════════════════════════════════════════════════════════
-//  MONGODB CONNECTION
+//  MONGODB CONNECTION — with retry logic
 // ══════════════════════════════════════════════════════════════
-mongoose.connect(process.env.MONGODB_URI)
-    .then(() => console.log('✅ Connected to MongoDB Atlas'))
-    .catch(err => console.error('❌ MongoDB error:', err));
+let isConnected = false;
+
+async function connectMongo() {
+    if (isConnected) return;
+    try {
+        await mongoose.connect(process.env.MONGODB_URI, {
+            serverSelectionTimeoutMS: 30000,
+            connectTimeoutMS: 30000,
+            socketTimeoutMS: 30000,
+            maxPoolSize: 10,
+        });
+        isConnected = true;
+        console.log('✅ Connected to MongoDB Atlas');
+    } catch (err) {
+        console.error('❌ MongoDB error:', err.message);
+        isConnected = false;
+        // Retry after 5 seconds
+        setTimeout(connectMongo, 5000);
+    }
+}
+
+mongoose.connection.on('disconnected', () => {
+    console.log('⚠️ MongoDB disconnected — retrying...');
+    isConnected = false;
+    setTimeout(connectMongo, 3000);
+});
+
+mongoose.connection.on('connected', () => {
+    isConnected = true;
+    console.log('✅ MongoDB connected!');
+});
+
+connectMongo();
 
 // ══════════════════════════════════════════════════════════════
-//  SCHEMA — all your sensors
+//  SCHEMA
 // ══════════════════════════════════════════════════════════════
 const SensorDataSchema = new mongoose.Schema({
-    // TMP117
-    temperature:  { type: Number, default: null },
-
-    // GSR
-    gsr:          { type: Number, default: null },
-
-    // MAX30102
-    heart_bpm:    { type: Number, default: null },
-    spo2:         { type: Number, default: null },
-
-    // BNO055 Orientation
+    temperature:   { type: Number, default: null },
+    gsr:           { type: Number, default: null },
+    heart_bpm:     { type: Number, default: null },
+    spo2:          { type: Number, default: null },
     bno055: {
-        x:        { type: Number, default: 0 },
-        y:        { type: Number, default: 0 },
-        z:        { type: Number, default: 0 },
-        enabled:  { type: Boolean, default: false }
+        x:         { type: Number, default: 0 },
+        y:         { type: Number, default: 0 },
+        z:         { type: Number, default: 0 },
+        enabled:   { type: Boolean, default: false }
     },
-
-    // MPU6050 Acceleration + Gyro
     mpu6050: {
-        ax:       { type: Number, default: 0 },
-        ay:       { type: Number, default: 0 },
-        az:       { type: Number, default: 0 },
-        gx:       { type: Number, default: 0 },
-        gy:       { type: Number, default: 0 },
-        gz:       { type: Number, default: 0 },
-        enabled:  { type: Boolean, default: false }
+        ax:        { type: Number, default: 0 },
+        ay:        { type: Number, default: 0 },
+        az:        { type: Number, default: 0 },
+        gx:        { type: Number, default: 0 },
+        gy:        { type: Number, default: 0 },
+        gz:        { type: Number, default: 0 },
+        enabled:   { type: Boolean, default: false }
     },
-
-    // RD-03E Radar
     radar: {
         distance_m: { type: Number, default: 0 },
         gesture:    { type: Boolean, default: false }
     },
-
-    // ML Alert (added by your local server)
-    ml_alert:     { type: String, enum: ['NORMAL', 'WARNING', 'DANGER'], default: 'NORMAL' },
-    ml_confidence:{ type: Number, default: 0 },
-
-    // Metadata
-    timestamp:    { type: Date, default: Date.now },
-    source:       { type: String, default: 'esp32' }
+    ml_alert:      { type: String, enum: ['NORMAL','WARNING','DANGER'], default: 'NORMAL' },
+    ml_confidence: { type: Number, default: 0 },
+    timestamp:     { type: Date, default: Date.now },
+    source:        { type: String, default: 'esp32' }
 });
 
 const SensorData = mongoose.model('SensorData', SensorDataSchema);
+
+// ══════════════════════════════════════════════════════════════
+//  MIDDLEWARE — check mongo before db operations
+// ══════════════════════════════════════════════════════════════
+function checkMongo(req, res, next) {
+    if (!isConnected) {
+        return res.status(503).json({
+            status: 'error',
+            message: 'MongoDB not connected yet — please wait 10 seconds and try again'
+        });
+    }
+    next();
+}
 
 // ══════════════════════════════════════════════════════════════
 //  ROOT
 // ══════════════════════════════════════════════════════════════
 app.get('/', (req, res) => {
     res.json({
-        name:      'FYP Health Monitor — Cloud API',
-        status:    'online',
+        name: 'FYP Health Monitor — Cloud API',
+        status: 'online',
+        mongodb: isConnected ? 'connected' : 'connecting...',
         endpoints: {
-            'POST /upload':        'ESP32 sends all sensor data here',
-            'GET  /latest':        'Most recent reading',
-            'GET  /data':          'Last 100 readings',
-            'GET  /history':       'All readings (with ?limit=N)',
-            'GET  /health':        'Server health check',
-            'GET  /export':        'Download as CSV',
-            'DELETE /clear':       'Clear all data (careful!)',
+            'POST /upload':  'ESP32 sends sensor data here',
+            'GET  /latest':  'Most recent reading',
+            'GET  /data':    'Last 100 readings',
+            'GET  /history': 'All readings',
+            'GET  /health':  'Server health check',
+            'GET  /export':  'Download as CSV',
         }
     });
 });
 
 // ══════════════════════════════════════════════════════════════
-//  POST /upload — ESP32 sends data here every 5s
+//  POST /upload — ESP32 sends data here
 // ══════════════════════════════════════════════════════════════
-app.post('/upload', async (req, res) => {
+app.post('/upload', checkMongo, async (req, res) => {
     try {
         const data = req.body;
-
-        if (!data || Object.keys(data).length === 0) {
+        if (!data || Object.keys(data).length === 0)
             return res.status(400).json({ status: 'error', message: 'No data received' });
-        }
 
         const entry = new SensorData({
             temperature:   data.temperature   || null,
@@ -107,72 +133,95 @@ app.post('/upload', async (req, res) => {
             ml_alert:      data.ml_alert      || 'NORMAL',
             ml_confidence: data.ml_confidence || 0,
             source:        data.source        || 'esp32',
-            timestamp:     new Date()
         });
 
         await entry.save();
-
-        console.log(`📡 [${entry.timestamp.toISOString()}] Saved: Temp=${data.temperature}°C | HR=${data.heart_bpm} BPM | GSR=${data.gsr} | Alert=${data.ml_alert || 'NORMAL'}`);
-
+        console.log(`📡 Saved: Temp=${data.temperature}°C | HR=${data.heart_bpm} | GSR=${data.gsr} | Alert=${data.ml_alert || 'NORMAL'}`);
         res.json({ status: 'ok', saved: true, id: entry._id });
 
-    } catch (error) {
-        console.error('Upload error:', error.message);
-        res.status(500).json({ status: 'error', message: error.message });
+    } catch (err) {
+        console.error('Upload error:', err.message);
+        res.status(500).json({ status: 'error', message: err.message });
     }
 });
 
 // ══════════════════════════════════════════════════════════════
-//  GET /latest — most recent reading
+//  GET /latest
 // ══════════════════════════════════════════════════════════════
-app.get('/latest', async (req, res) => {
+app.get('/latest', checkMongo, async (req, res) => {
     try {
         const data = await SensorData.findOne().sort({ timestamp: -1 });
         if (!data) return res.status(204).json({ message: 'No data yet' });
         res.json(data);
-    } catch (error) {
-        res.status(500).json({ status: 'error', message: error.message });
+    } catch (err) {
+        res.status(500).json({ status: 'error', message: err.message });
     }
 });
 
 // ══════════════════════════════════════════════════════════════
-//  GET /data — last N readings (default 100)
+//  GET /data — last 100 readings
 // ══════════════════════════════════════════════════════════════
-app.get('/data', async (req, res) => {
+app.get('/data', checkMongo, async (req, res) => {
     try {
         const limit = parseInt(req.query.limit) || 100;
-        const data = await SensorData.find()
-            .sort({ timestamp: -1 })
-            .limit(limit);
+        const data  = await SensorData.find().sort({ timestamp: -1 }).limit(limit);
         res.json({ total: data.length, data });
-    } catch (error) {
-        res.status(500).json({ status: 'error', message: error.message });
+    } catch (err) {
+        res.status(500).json({ status: 'error', message: err.message });
     }
 });
 
 // ══════════════════════════════════════════════════════════════
-//  GET /history — all readings with optional filters
+//  GET /history
 // ══════════════════════════════════════════════════════════════
-app.get('/history', async (req, res) => {
+app.get('/history', checkMongo, async (req, res) => {
     try {
-        const limit  = parseInt(req.query.limit)  || 1000;
-        const alert  = req.query.alert; // filter by ml_alert e.g. ?alert=DANGER
+        const limit  = parseInt(req.query.limit) || 1000;
+        const alert  = req.query.alert;
         const filter = alert ? { ml_alert: alert.toUpperCase() } : {};
-
-        const data = await SensorData.find(filter)
-            .sort({ timestamp: -1 })
-            .limit(limit);
-
+        const data   = await SensorData.find(filter).sort({ timestamp: -1 }).limit(limit);
         res.json({ total: data.length, data });
-    } catch (error) {
-        res.status(500).json({ status: 'error', message: error.message });
+    } catch (err) {
+        res.status(500).json({ status: 'error', message: err.message });
     }
 });
 
 // ══════════════════════════════════════════════════════════════
-//  GET /export — download all data as CSV
+//  GET /health
 // ══════════════════════════════════════════════════════════════
-app.get('/export', async (req, res) => {
+app.get('/health', async (req, res) => {
+    // Health works even if mongo is connecting
+    try {
+        let count = 0, latest = null, dangers = 0, warnings = 0;
+        if (isConnected) {
+            count    = await SensorData.countDocuments();
+            latest   = await SensorData.findOne().sort({ timestamp: -1 });
+            dangers  = await SensorData.countDocuments({ ml_alert: 'DANGER' });
+            warnings = await SensorData.countDocuments({ ml_alert: 'WARNING' });
+        }
+        res.json({
+            status:         'ok',
+            mongodb:        isConnected ? 'connected' : 'connecting...',
+            uptime_seconds: Math.floor(process.uptime()),
+            total_readings: count,
+            danger_alerts:  dangers,
+            warning_alerts: warnings,
+            last_upload:    latest ? latest.timestamp : null,
+        });
+    } catch (err) {
+        res.json({
+            status:  'ok',
+            mongodb: 'connecting...',
+            uptime_seconds: Math.floor(process.uptime()),
+            error:   err.message
+        });
+    }
+});
+
+// ══════════════════════════════════════════════════════════════
+//  GET /export — download as CSV
+// ══════════════════════════════════════════════════════════════
+app.get('/export', checkMongo, async (req, res) => {
     try {
         const data = await SensorData.find().sort({ timestamp: 1 });
         if (data.length === 0) return res.status(404).json({ error: 'No data to export' });
@@ -181,7 +230,6 @@ app.get('/export', async (req, res) => {
                          'bno055_x','bno055_y','bno055_z',
                          'mpu6050_ax','mpu6050_ay','mpu6050_az',
                          'radar_distance','ml_alert','ml_confidence','source'];
-
         const csv = [
             headers.join(','),
             ...data.map(row => [
@@ -206,45 +254,20 @@ app.get('/export', async (req, res) => {
         res.setHeader('Content-Type', 'text/csv');
         res.setHeader('Content-Disposition', 'attachment; filename="fyp_sensor_data.csv"');
         res.send(csv);
-
-    } catch (error) {
-        res.status(500).json({ status: 'error', message: error.message });
+    } catch (err) {
+        res.status(500).json({ status: 'error', message: err.message });
     }
 });
 
 // ══════════════════════════════════════════════════════════════
-//  GET /health
+//  DELETE /clear
 // ══════════════════════════════════════════════════════════════
-app.get('/health', async (req, res) => {
-    try {
-        const count   = await SensorData.countDocuments();
-        const latest  = await SensorData.findOne().sort({ timestamp: -1 });
-        const dangers = await SensorData.countDocuments({ ml_alert: 'DANGER' });
-        const warnings= await SensorData.countDocuments({ ml_alert: 'WARNING' });
-
-        res.json({
-            status:          'ok',
-            mongodb:         mongoose.connection.readyState === 1 ? 'connected' : 'disconnected',
-            uptime_seconds:  Math.floor(process.uptime()),
-            total_readings:  count,
-            danger_alerts:   dangers,
-            warning_alerts:  warnings,
-            last_upload:     latest ? latest.timestamp : null,
-        });
-    } catch (error) {
-        res.status(500).json({ status: 'error', message: error.message });
-    }
-});
-
-// ══════════════════════════════════════════════════════════════
-//  DELETE /clear — wipe all data
-// ══════════════════════════════════════════════════════════════
-app.delete('/clear', async (req, res) => {
+app.delete('/clear', checkMongo, async (req, res) => {
     try {
         await SensorData.deleteMany({});
-        res.json({ success: true, message: 'All data cleared from MongoDB' });
-    } catch (error) {
-        res.status(500).json({ status: 'error', message: error.message });
+        res.json({ success: true, message: 'All data cleared' });
+    } catch (err) {
+        res.status(500).json({ status: 'error', message: err.message });
     }
 });
 
