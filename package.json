@@ -1,6 +1,7 @@
 {
-  "name": "arduino-api",
-  "version": "1.0.0",
+  "name": "fyp-health-monitor-cloud",
+  "version": "2.0.0",
+  "description": "FYP Health Monitor Cloud API with MongoDB",
   "main": "server.js",
   "scripts": {
     "start": "node server.js"
@@ -8,7 +9,7 @@
   "dependencies": {
     "express": "^4.18.2",
     "mongoose": "^8.0.0",
-    "dotenv": "^16.3.1",
-    "cors": "^2.8.5"
+    "cors": "^2.8.5",
+    "dotenv": "^16.3.1"
   }
 }
