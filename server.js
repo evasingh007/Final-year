@@ -76,7 +76,8 @@ const SensorDataSchema = new mongoose.Schema({
     ml_alert:      { type: String, enum: ['NORMAL','WARNING','DANGER'], default: 'NORMAL' },
     ml_confidence: { type: Number, default: 0 },
     timestamp:     { type: Date, default: Date.now },
-    source:        { type: String, default: 'esp32' }
+    source:        { type: String, default: 'esp32' },
+    pcb:           { type: Number, default: null }
 });
 
 const SensorData = mongoose.model('SensorData', SensorDataSchema);
@@ -133,6 +134,7 @@ app.post('/upload', checkMongo, async (req, res) => {
             ml_alert:      data.ml_alert      || 'NORMAL',
             ml_confidence: data.ml_confidence || 0,
             source:        data.source        || 'esp32',
+            pcb:           data.pcb           || null,
         });
 
         await entry.save();
