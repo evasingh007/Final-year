@@ -1,292 +1,338 @@
 const express = require('express');
-const mongoose = require('mongoose');
 const cors = require('cors');
-require('dotenv').config();
+const bcrypt = require('bcryptjs');
+const path = require('path');
+const fs = require('fs');
+const https = require('https');
 
 const app = express();
-const PORT = process.env.PORT || 3000;
+const PORT = 3000;
 
-app.use(express.json());
 app.use(cors());
+app.use(express.json());
+app.use(express.static(__dirname));
 
 // ══════════════════════════════════════════════════════════════
-//  MONGODB CONNECTION — with retry logic
+//  YOUR RENDER CLOUD URL — Updated!
 // ══════════════════════════════════════════════════════════════
-let isConnected = false;
+const CLOUD_URL = 'https://final-year-6.onrender.com';
 
-async function connectMongo() {
-    if (isConnected) return;
+// ══════════════════════════════════════════════════════════════
+//  USER AUTH
+// ══════════════════════════════════════════════════════════════
+const USERS_FILE = path.join(__dirname, 'users.json');
+
+function initializeUsersFile() {
+    if (!fs.existsSync(USERS_FILE)) {
+        const defaultUsers = [{
+            id: 1,
+            email: 'admin@sensordash.com',
+            password: '$2a$10$N9qo8uLOickgx2ZMRZoMy.Mrq3J1Z1z5zXZJ9d7Y4W4tS0JQK4W6a',
+            name: 'Admin User',
+            role: 'admin',
+            createdAt: new Date().toISOString(),
+            lastLogin: null
+        }];
+        fs.writeFileSync(USERS_FILE, JSON.stringify(defaultUsers, null, 2));
+        console.log('✅ Created users.json');
+    }
+}
+
+function readUsers() {
     try {
-        await mongoose.connect(process.env.MONGODB_URI, {
-            serverSelectionTimeoutMS: 30000,
-            connectTimeoutMS: 30000,
-            socketTimeoutMS: 30000,
-            maxPoolSize: 10,
-        });
-        isConnected = true;
-        console.log('✅ Connected to MongoDB Atlas');
-    } catch (err) {
-        console.error('❌ MongoDB error:', err.message);
-        isConnected = false;
-        // Retry after 5 seconds
-        setTimeout(connectMongo, 5000);
-    }
+        if (!fs.existsSync(USERS_FILE)) return [];
+        return JSON.parse(fs.readFileSync(USERS_FILE, 'utf8'));
+    } catch (e) { return []; }
 }
 
-mongoose.connection.on('disconnected', () => {
-    console.log('⚠️ MongoDB disconnected — retrying...');
-    isConnected = false;
-    setTimeout(connectMongo, 3000);
-});
+function writeUsers(users) {
+    try { fs.writeFileSync(USERS_FILE, JSON.stringify(users, null, 2)); return true; }
+    catch (e) { return false; }
+}
 
-mongoose.connection.on('connected', () => {
-    isConnected = true;
-    console.log('✅ MongoDB connected!');
-});
-
-connectMongo();
+initializeUsersFile();
 
 // ══════════════════════════════════════════════════════════════
-//  SCHEMA
+//  CSV FALLBACK
 // ══════════════════════════════════════════════════════════════
-const SensorDataSchema = new mongoose.Schema({
-    temperature:   { type: Number, default: null },
-    gsr:           { type: Number, default: null },
-    heart_bpm:     { type: Number, default: null },
-    spo2:          { type: Number, default: null },
-    bno055: {
-        x:         { type: Number, default: 0 },
-        y:         { type: Number, default: 0 },
-        z:         { type: Number, default: 0 },
-        enabled:   { type: Boolean, default: false }
-    },
-    mpu6050: {
-        ax:        { type: Number, default: 0 },
-        ay:        { type: Number, default: 0 },
-        az:        { type: Number, default: 0 },
-        gx:        { type: Number, default: 0 },
-        gy:        { type: Number, default: 0 },
-        gz:        { type: Number, default: 0 },
-        enabled:   { type: Boolean, default: false }
-    },
-    radar: {
-        distance_m: { type: Number, default: 0 },
-        gesture:    { type: Boolean, default: false }
-    },
-    ml_alert:      { type: String, enum: ['NORMAL','WARNING','DANGER'], default: 'NORMAL' },
-    ml_confidence: { type: Number, default: 0 },
-    timestamp:     { type: Date, default: Date.now },
-    source:        { type: String, default: 'esp32' },
-    pcb:           { type: Number, default: null }
-});
-
-const SensorData = mongoose.model('SensorData', SensorDataSchema);
-
-// ══════════════════════════════════════════════════════════════
-//  MIDDLEWARE — check mongo before db operations
-// ══════════════════════════════════════════════════════════════
-function checkMongo(req, res, next) {
-    if (!isConnected) {
-        return res.status(503).json({
-            status: 'error',
-            message: 'MongoDB not connected yet — please wait 10 seconds and try again'
-        });
+function loadCSV(filename) {
+    const filePath = path.join(__dirname, filename);
+    if (!fs.existsSync(filePath)) {
+        console.warn(`⚠️  CSV not found: ${filename}`);
+        return null;
     }
-    next();
+    const lines = fs.readFileSync(filePath, 'utf8')
+        .split('\n').map(l => l.trim()).filter(l => l.length > 0);
+    const headers = lines[0].split(',').map(h => h.trim());
+    const rows = lines.slice(1).map(line => {
+        const vals = line.split(',');
+        const obj = {};
+        headers.forEach((h, i) => { obj[h] = isNaN(vals[i]) ? vals[i] : parseFloat(vals[i]); });
+        return obj;
+    });
+    console.log(`✅ CSV loaded: ${filename} (${rows.length} rows)`);
+    return rows;
+}
+
+const tmpData = loadCSV('TMP117_dataset.csv');
+const gsrData = loadCSV('gsr_sensor_dataset.csv');
+const maxData = loadCSV('MAX30102.csv');
+const imuData = loadCSV('IMU_Data_1_No_Mag_.csv');
+
+let csvRowIndex = 0;
+const CSV_TOTAL = Math.max(
+    tmpData ? tmpData.length : 0,
+    gsrData ? gsrData.length : 0,
+    imuData ? imuData.length : 0,
+    500
+);
+
+setInterval(() => {
+    csvRowIndex = (csvRowIndex + 1) % CSV_TOTAL;
+}, 3000);
+
+function getCSVReading() {
+    const idx = csvRowIndex;
+    let temperature = 36.7, gsr = 0.6, spo2 = 87.5, heart_bpm = 75;
+    let bno055  = { x: 0, y: 0, z: 0 };
+    let mpu6050 = { ax: 0, ay: 0, az: 9.8 };
+
+    if (tmpData) temperature = tmpData[idx % tmpData.length]['temperature_C'] || 36.7;
+    if (gsrData) gsr         = gsrData[idx % gsrData.length]['gsr_microsiemens'] || 0.6;
+
+    if (maxData) {
+        const row  = maxData[idx % maxData.length];
+        const keys = Object.keys(row);
+        spo2       = parseFloat(row[keys[10]]) || 87.5;
+        const accMag = Math.sqrt(
+            Math.pow(parseFloat(row[keys[0]]) || 0, 2) +
+            Math.pow(parseFloat(row[keys[1]]) || 0, 2) +
+            Math.pow(parseFloat(row[keys[2]]) || 0, 2)
+        );
+        heart_bpm = Math.min(Math.max(Math.round(65 + accMag * 8), 55), 130);
+    }
+
+    if (imuData) {
+        const row = imuData[idx % imuData.length];
+        bno055  = { x: row['Euler_x'] || 0, y: row['Euler_y'] || 0, z: row['Euler_z'] || 0 };
+        mpu6050 = { ax: row['Acc_x']  || 0, ay: row['Acc_y']  || 0, az: row['Acc_z']  || 9.8 };
+    }
+
+    return { temperature, gsr, spo2, heart_bpm, bno055, mpu6050, source: 'csv' };
 }
 
 // ══════════════════════════════════════════════════════════════
-//  ROOT
+//  FETCH FROM RENDER CLOUD
 // ══════════════════════════════════════════════════════════════
-app.get('/', (req, res) => {
+let latestCloudData = null;
+let cloudDataAge    = null;
+let cloudOnline     = false;
+
+function fetchFromCloud() {
+    const req = https.get(`${CLOUD_URL}/latest`, { timeout: 5000 }, (res) => {
+        let body = '';
+        res.on('data', chunk => body += chunk);
+        res.on('end', () => {
+            try {
+                if (res.statusCode === 204) { cloudOnline = true; return; }
+                const data = JSON.parse(body);
+                if (data && data.temperature !== undefined) {
+                    latestCloudData = data;
+                    cloudDataAge    = Date.now();
+                    cloudOnline     = true;
+                    console.log(`☁️  Cloud: Temp=${data.temperature}°C | HR=${data.heart_bpm} | GSR=${data.gsr}`);
+                }
+            } catch (e) { cloudOnline = false; }
+        });
+    });
+    req.on('error', () => { cloudOnline = false; });
+    req.on('timeout', () => { req.destroy(); cloudOnline = false; });
+}
+
+setInterval(fetchFromCloud, 5000);
+fetchFromCloud();
+
+// ══════════════════════════════════════════════════════════════
+//  SMART DATA — Priority: ESP32 > Cloud > CSV
+// ══════════════════════════════════════════════════════════════
+let latestESP32Data = null;
+let esp32DataAge    = null;
+
+function getBestData() {
+    if (latestESP32Data && esp32DataAge && (Date.now() - esp32DataAge) < 10000)
+        return { ...latestESP32Data, source: 'esp32_live' };
+    if (latestCloudData && cloudDataAge && (Date.now() - cloudDataAge) < 15000)
+        return { ...latestCloudData, source: 'cloud' };
+    return getCSVReading();
+}
+
+// ══════════════════════════════════════════════════════════════
+//  FORWARD TO RENDER CLOUD
+// ══════════════════════════════════════════════════════════════
+function forwardToCloud(data) {
+    try {
+        const body    = JSON.stringify(data);
+        const urlObj  = new URL(`${CLOUD_URL}/upload`);
+        const options = {
+            hostname: urlObj.hostname,
+            path:     urlObj.pathname,
+            method:   'POST',
+            headers:  { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) },
+            timeout:  5000
+        };
+        const req = https.request(options, (res) => {
+            console.log(`☁️  Forwarded to cloud: ${res.statusCode}`);
+        });
+        req.on('error', (e) => console.warn('Cloud forward error:', e.message));
+        req.write(body);
+        req.end();
+    } catch (e) { console.warn('Could not forward to cloud:', e.message); }
+}
+
+// ══════════════════════════════════════════════════════════════
+//  API ENDPOINTS
+// ══════════════════════════════════════════════════════════════
+app.get('/api/sensors', (req, res) => {
+    const data = getBestData();
+    res.json({ ...data, timestamp: new Date().toISOString() });
+});
+
+app.post('/api/sensors', (req, res) => {
+    console.log('📡 ESP32 direct:', JSON.stringify(req.body).substring(0, 80));
+    latestESP32Data = req.body;
+    esp32DataAge    = Date.now();
+    forwardToCloud(req.body);
+    res.json({ success: true, message: 'Data received' });
+});
+
+app.get('/api/health', (req, res) => {
     res.json({
-        name: 'FYP Health Monitor — Cloud API',
-        status: 'online',
-        mongodb: isConnected ? 'connected' : 'connecting...',
-        endpoints: {
-            'POST /upload':  'ESP32 sends sensor data here',
-            'GET  /latest':  'Most recent reading',
-            'GET  /data':    'Last 100 readings',
-            'GET  /history': 'All readings',
-            'GET  /health':  'Server health check',
-            'GET  /export':  'Download as CSV',
+        status:      'ok',
+        cloud:       cloudOnline ? 'online' : 'offline',
+        cloud_url:   CLOUD_URL,
+        data_source: getBestData().source,
+        csv_loaded: {
+            TMP117:   tmpData ? tmpData.length + ' rows' : 'not found',
+            GSR:      gsrData ? gsrData.length + ' rows' : 'not found',
+            MAX30102: maxData ? maxData.length + ' rows' : 'not found',
+            IMU:      imuData ? imuData.length + ' rows' : 'not found',
         }
     });
 });
 
-// ══════════════════════════════════════════════════════════════
-//  POST /upload — ESP32 sends data here
-// ══════════════════════════════════════════════════════════════
-app.post('/upload', checkMongo, async (req, res) => {
-    try {
-        const data = req.body;
-        if (!data || Object.keys(data).length === 0)
-            return res.status(400).json({ status: 'error', message: 'No data received' });
-
-        const entry = new SensorData({
-            temperature:   data.temperature   || null,
-            gsr:           data.gsr           || null,
-            heart_bpm:     data.heart_bpm     || null,
-            spo2:          data.spo2          || null,
-            bno055:        data.bno055        || {},
-            mpu6050:       data.mpu6050       || {},
-            radar:         data.radar         || {},
-            ml_alert:      data.ml_alert      || 'NORMAL',
-            ml_confidence: data.ml_confidence || 0,
-            source:        data.source        || 'esp32',
-            pcb:           data.pcb           || null,
+app.get('/api/history', (req, res) => {
+    const req2 = https.get(`${CLOUD_URL}/history?limit=100`, { timeout: 8000 }, (r) => {
+        let body = '';
+        r.on('data', chunk => body += chunk);
+        r.on('end', () => {
+            try { res.json(JSON.parse(body)); }
+            catch (e) { res.status(500).json({ error: 'Could not fetch history' }); }
         });
-
-        await entry.save();
-        console.log(`📡 Saved: Temp=${data.temperature}°C | HR=${data.heart_bpm} | GSR=${data.gsr} | Alert=${data.ml_alert || 'NORMAL'}`);
-        res.json({ status: 'ok', saved: true, id: entry._id });
-
-    } catch (err) {
-        console.error('Upload error:', err.message);
-        res.status(500).json({ status: 'error', message: err.message });
-    }
+    });
+    req2.on('error', () => res.status(500).json({ error: 'Cloud unavailable' }));
 });
 
-// ══════════════════════════════════════════════════════════════
-//  GET /latest
-// ══════════════════════════════════════════════════════════════
-app.get('/latest', checkMongo, async (req, res) => {
-    try {
-        const data = await SensorData.findOne().sort({ timestamp: -1 });
-        if (!data) return res.status(204).json({ message: 'No data yet' });
-        res.json(data);
-    } catch (err) {
-        res.status(500).json({ status: 'error', message: err.message });
-    }
+app.get('/api/check-email/:email', (req, res) => {
+    const email = req.params.email.toLowerCase();
+    res.json({ exists: readUsers().some(u => u.email.toLowerCase() === email) });
 });
 
-// ══════════════════════════════════════════════════════════════
-//  GET /data — last 100 readings
-// ══════════════════════════════════════════════════════════════
-app.get('/data', checkMongo, async (req, res) => {
+app.post('/api/register', async (req, res) => {
     try {
-        const limit = parseInt(req.query.limit) || 100;
-        const data  = await SensorData.find().sort({ timestamp: -1 }).limit(limit);
-        res.json({ total: data.length, data });
-    } catch (err) {
-        res.status(500).json({ status: 'error', message: err.message });
-    }
+        const { name, email, password, age, gender, occupation } = req.body;
+        if (!name || !email || !password)
+            return res.status(400).json({ success: false, error: 'All fields required' });
+        if (password.length < 6)
+            return res.status(400).json({ success: false, error: 'Password min 6 chars' });
+        const users = readUsers();
+        if (users.some(u => u.email.toLowerCase() === email.toLowerCase()))
+            return res.status(400).json({ success: false, error: 'Email already registered' });
+        const hash = await bcrypt.hash(password, await bcrypt.genSalt(10));
+        const newUser = {
+            id: users.length > 0 ? Math.max(...users.map(u => u.id)) + 1 : 1,
+            email: email.toLowerCase(), password: hash, name: name.trim(),
+            age: age||null, gender: gender||null, occupation: occupation||null,
+            role: 'user', createdAt: new Date().toISOString(), lastLogin: null
+        };
+        users.push(newUser);
+        writeUsers(users);
+        res.json({ success: true, user: { id: newUser.id, name: newUser.name, email: newUser.email, role: newUser.role, age: newUser.age||null, gender: newUser.gender||null, occupation: newUser.occupation||null, createdAt: newUser.createdAt||null } });
+    } catch (e) { res.status(500).json({ success: false, error: 'Server error' }); }
 });
 
-// ══════════════════════════════════════════════════════════════
-//  GET /history
-// ══════════════════════════════════════════════════════════════
-app.get('/history', checkMongo, async (req, res) => {
+app.post('/api/login', async (req, res) => {
     try {
-        const limit  = parseInt(req.query.limit) || 1000;
-        const alert  = req.query.alert;
-        const filter = alert ? { ml_alert: alert.toUpperCase() } : {};
-        const data   = await SensorData.find(filter).sort({ timestamp: -1 }).limit(limit);
-        res.json({ total: data.length, data });
-    } catch (err) {
-        res.status(500).json({ status: 'error', message: err.message });
-    }
+        const { email, password } = req.body;
+        if (!email || !password)
+            return res.status(400).json({ success: false, error: 'Email and password required' });
+        const users = readUsers();
+        const user  = users.find(u => u.email.toLowerCase() === email.toLowerCase());
+        if (!user || !await bcrypt.compare(password, user.password))
+            return res.status(401).json({ success: false, error: 'Invalid email or password' });
+        user.lastLogin = new Date().toISOString();
+        writeUsers(users);
+        console.log(`✅ Login: ${email}`);
+        res.json({ success: true, user: { id: user.id, email: user.email, name: user.name, role: user.role, age: user.age||null, gender: user.gender||null, occupation: user.occupation||null, createdAt: user.createdAt||null, lastLogin: user.lastLogin||null } });
+    } catch (e) { res.status(500).json({ success: false, error: 'Server error' }); }
 });
 
+
 // ══════════════════════════════════════════════════════════════
-//  GET /health
+//  USER-SPECIFIC HISTORY (per user readings)
 // ══════════════════════════════════════════════════════════════
-app.get('/health', async (req, res) => {
-    // Health works even if mongo is connecting
+app.get('/api/my-history', async (req, res) => {
+    const userId = req.query.userId;
+    const limit  = parseInt(req.query.limit) || 100;
     try {
-        let count = 0, latest = null, dangers = 0, warnings = 0;
-        if (isConnected) {
-            count    = await SensorData.countDocuments();
-            latest   = await SensorData.findOne().sort({ timestamp: -1 });
-            dangers  = await SensorData.countDocuments({ ml_alert: 'DANGER' });
-            warnings = await SensorData.countDocuments({ ml_alert: 'WARNING' });
-        }
-        res.json({
-            status:         'ok',
-            mongodb:        isConnected ? 'connected' : 'connecting...',
-            uptime_seconds: Math.floor(process.uptime()),
-            total_readings: count,
-            danger_alerts:  dangers,
-            warning_alerts: warnings,
-            last_upload:    latest ? latest.timestamp : null,
+        const https2 = require('https');
+        const url = userId
+            ? `${CLOUD_URL}/history?limit=${limit}&userId=${userId}`
+            : `${CLOUD_URL}/history?limit=${limit}`;
+        const req2 = https2.get(url, { timeout: 8000 }, (r) => {
+            let body = '';
+            r.on('data', chunk => body += chunk);
+            r.on('end', () => {
+                try { res.json(JSON.parse(body)); }
+                catch (e) { res.status(500).json({ error: 'Parse error' }); }
+            });
         });
-    } catch (err) {
-        res.json({
-            status:  'ok',
-            mongodb: 'connecting...',
-            uptime_seconds: Math.floor(process.uptime()),
-            error:   err.message
-        });
-    }
+        req2.on('error', () => res.status(500).json({ error: 'Cloud unavailable' }));
+    } catch (e) { res.status(500).json({ error: 'Server error' }); }
 });
 
 // ══════════════════════════════════════════════════════════════
-//  GET /export — download as CSV
+//  HTML ROUTES
 // ══════════════════════════════════════════════════════════════
-app.get('/export', checkMongo, async (req, res) => {
-    try {
-        const data = await SensorData.find().sort({ timestamp: 1 });
-        if (data.length === 0) return res.status(404).json({ error: 'No data to export' });
-
-        const headers = ['timestamp','temperature','gsr','heart_bpm','spo2',
-                         'bno055_x','bno055_y','bno055_z',
-                         'mpu6050_ax','mpu6050_ay','mpu6050_az',
-                         'radar_distance','ml_alert','ml_confidence','source'];
-        const csv = [
-            headers.join(','),
-            ...data.map(row => [
-                row.timestamp?.toISOString() || '',
-                row.temperature || '',
-                row.gsr || '',
-                row.heart_bpm || '',
-                row.spo2 || '',
-                row.bno055?.x || 0,
-                row.bno055?.y || 0,
-                row.bno055?.z || 0,
-                row.mpu6050?.ax || 0,
-                row.mpu6050?.ay || 0,
-                row.mpu6050?.az || 0,
-                row.radar?.distance_m || 0,
-                row.ml_alert || 'NORMAL',
-                row.ml_confidence || 0,
-                row.source || 'esp32'
-            ].join(','))
-        ].join('\n');
-
-        res.setHeader('Content-Type', 'text/csv');
-        res.setHeader('Content-Disposition', 'attachment; filename="fyp_sensor_data.csv"');
-        res.send(csv);
-    } catch (err) {
-        res.status(500).json({ status: 'error', message: err.message });
-    }
-});
-
-// ══════════════════════════════════════════════════════════════
-//  DELETE /clear
-// ══════════════════════════════════════════════════════════════
-app.delete('/clear', checkMongo, async (req, res) => {
-    try {
-        await SensorData.deleteMany({});
-        res.json({ success: true, message: 'All data cleared' });
-    } catch (err) {
-        res.status(500).json({ status: 'error', message: err.message });
-    }
-});
+app.get('/',               (req, res) => res.sendFile(path.join(__dirname, 'Login.html')));
+app.get('/login.html',     (req, res) => res.sendFile(path.join(__dirname, 'Login.html')));
+app.get('/Login.html',     (req, res) => res.sendFile(path.join(__dirname, 'Login.html')));
+app.get('/signup.html',    (req, res) => res.sendFile(path.join(__dirname, 'Signup.html')));
+app.get('/Signup.html',    (req, res) => res.sendFile(path.join(__dirname, 'Signup.html')));
+app.get('/dashboard.html', (req, res) => res.sendFile(path.join(__dirname, 'Dashboard.html')));
+app.get('/Dashboard.html', (req, res) => res.sendFile(path.join(__dirname, 'Dashboard.html')));
+app.get('/data.html',      (req, res) => res.sendFile(path.join(__dirname, 'data.html')));
+app.get('/Data.html',      (req, res) => res.sendFile(path.join(__dirname, 'data.html')));
+app.get('/graphs.html',    (req, res) => res.sendFile(path.join(__dirname, 'graphs.html')));
+app.get('/profile.html',   (req, res) => res.sendFile(path.join(__dirname, 'profile.html')));
+app.get('/settings.html',  (req, res) => res.sendFile(path.join(__dirname, 'settings.html')));
 
 // ══════════════════════════════════════════════════════════════
 //  START
 // ══════════════════════════════════════════════════════════════
 app.listen(PORT, () => {
     console.log('');
-    console.log('╔══════════════════════════════════════════════╗');
-    console.log('║   FYP Health Monitor — Render Cloud API      ║');
-    console.log('╠══════════════════════════════════════════════╣');
-    console.log(`║  🌐  Port: ${PORT}                               ║`);
-    console.log('║  📡  POST /upload   ← ESP32 sends here       ║');
-    console.log('║  📊  GET  /latest   ← Dashboard reads here   ║');
-    console.log('║  💾  GET  /history  ← All MongoDB data       ║');
-    console.log('║  📥  GET  /export   ← Download CSV           ║');
-    console.log('║  ❤️   GET  /health   ← Check status           ║');
-    console.log('╚══════════════════════════════════════════════╝');
+    console.log('╔══════════════════════════════════════════════════════╗');
+    console.log('║         FYP Health Monitor — Local Server            ║');
+    console.log('╠══════════════════════════════════════════════════════╣');
+    console.log(`║  🌐  Dashboard: http://localhost:${PORT}/Dashboard.html  ║`);
+    console.log(`║  ☁️   Cloud:     ${CLOUD_URL}      ║`);
+    console.log('╠══════════════════════════════════════════════════════╣');
+    console.log('║  Data priority:                                      ║');
+    console.log('║  1. ESP32 direct  →  POST /api/sensors               ║');
+    console.log('║  2. Render cloud  →  auto fetched every 5s           ║');
+    console.log('║  3. CSV files     →  fallback demo mode              ║');
+    console.log('╠══════════════════════════════════════════════════════╣');
+    console.log('║  Login: admin@sensordash.com  /  admin123            ║');
+    console.log('╚══════════════════════════════════════════════════════╝');
     console.log('');
 });
